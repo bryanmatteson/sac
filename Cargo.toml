@@ -43,7 +43,7 @@ thiserror             = "2"
 unicode-normalization = "0.1"
 zstd                  = { version = "0.13", optional = true }
 
-ruzstd                = "0.8"
+ruzstd                = "0.9.1"
 reqwest               = { version = "0.13", default-features = false, features = ["blocking", "rustls"], optional = true }
 tempfile              = { version = "3", optional = true }
 same-file             = { version = "1", optional = true }
