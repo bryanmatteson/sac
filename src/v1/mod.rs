@@ -4,6 +4,7 @@ pub mod cbor;
 pub mod cbor_view;
 #[cfg(feature = "http")]
 pub mod http;
+pub mod indexed_table;
 pub mod metadata;
 #[cfg(feature = "native")]
 pub mod native;
@@ -757,9 +758,14 @@ impl Reader {
         if len < 128 {
             return Err(corrupt("short preamble"));
         }
-        let mut bootstrap = vec![0; len.min(BOOTSTRAP_SIZE as u64) as usize];
-        source.read_exact_at(0, &mut bootstrap)?;
-        let header = Preamble::decode(&bootstrap[..128])?;
+        let mut bootstrap = Vec::new();
+        let header = if let Some(bytes) = source.slice_at(0, wire::PREAMBLE_SIZE) {
+            Preamble::decode(bytes)?
+        } else {
+            bootstrap.resize(len.min(BOOTSTRAP_SIZE as u64) as usize, 0);
+            source.read_exact_at(0, &mut bootstrap)?;
+            Preamble::decode(&bootstrap[..wire::PREAMBLE_SIZE])?
+        };
         let mut diagnostics = Vec::new();
         let (offset, slot) = if header.policy == LocatorPolicy::Sealed {
             (
@@ -768,8 +774,13 @@ impl Reader {
                 None,
             )
         } else {
-            if bootstrap.len() != BOOTSTRAP_SIZE {
+            if len < BOOTSTRAP_SIZE as u64 {
                 return Err(corrupt("short live bootstrap"));
+            }
+            if bootstrap.is_empty() {
+                // Slots belong to a live file and must be sampled together.
+                bootstrap.resize(BOOTSTRAP_SIZE, 0);
+                source.read_exact_at(0, &mut bootstrap)?;
             }
             let mut selected = None;
             for attempt in 0..3 {
@@ -816,8 +827,16 @@ impl Reader {
         if end > current_len {
             return Err(corrupt("publication beyond file"));
         }
-        let mut control = vec![0; (end - start) as usize];
-        source.read_exact_at(start, &mut control)?;
+        let length = (end - start) as usize;
+        let owned;
+        let control = if let Some(bytes) = source.slice_at(start, length) {
+            bytes
+        } else {
+            let mut bytes = vec![0; length];
+            source.read_exact_at(start, &mut bytes)?;
+            owned = bytes;
+            &owned
+        };
         let trailer = Trailer::decode(
             &control[(offset - start) as usize..],
             &header,
@@ -855,7 +874,7 @@ impl Reader {
         }
         reader.admit_control(&Control {
             start,
-            bytes: &control,
+            bytes: control,
         })?;
         Ok(reader)
     }
@@ -945,6 +964,48 @@ impl Reader {
             std::sync::atomic::Ordering::Relaxed,
         );
         Ok(object)
+    }
+    /// Read an authenticated frame into reusable scratch, or borrow it directly
+    /// from a source that implements `slice_at`. The decoded-size limit is
+    /// checked before decompression. No owned object or child table is created.
+    pub(crate) fn frame_at<'a, S: ReadAt + ?Sized>(
+        &self,
+        source: &'a S,
+        reference: ObjectRef,
+        encoded: &'a mut Vec<u8>,
+        decoder: &'a mut wire::FrameDecoder,
+        max_decoded: usize,
+    ) -> Result<wire::FrameView<'a>> {
+        let request = self.request(reference)?;
+        let length = request.length as usize;
+        let frame = if let Some(bytes) = source.slice_at(request.offset, length) {
+            bytes
+        } else {
+            encoded.resize(length, 0);
+            source.read_exact_at(request.offset, encoded)?;
+            encoded
+        };
+        self.decode_frame_view(reference, frame, decoder, max_decoded)
+    }
+    pub(super) fn decode_frame_view<'a>(
+        &self,
+        reference: ObjectRef,
+        frame: &'a [u8],
+        decoder: &'a mut wire::FrameDecoder,
+        max_decoded: usize,
+    ) -> Result<wire::FrameView<'a>> {
+        let view = decoder.decode_bounded(
+            reference,
+            frame,
+            self.first_record_offset(),
+            self.trailer_offset,
+            max_decoded,
+        )?;
+        self.counters.decoded_bytes.fetch_add(
+            view.canonical_len() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        Ok(view)
     }
     pub fn statistics(&self) -> ReadStatistics {
         use std::sync::atomic::Ordering::Relaxed;

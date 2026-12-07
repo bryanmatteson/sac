@@ -515,6 +515,50 @@ bounded raw cache, authenticates object IDs on every route, and reports
 requested ranges separately from response body bytes. The
 [CLI guide](sac1-cli.md#http-range-reads) gives the request rules and limits.
 
+## Indexed integer tables
+
+[`sac.indexed_table.v1`](../specs/06-indexed-table-v1.md) stores one immutable
+table of `u32` keys and opaque byte values in a snapshot. Pass strictly
+increasing rows to `sac::indexed_table::build` and attach its returned profile
+to `resources::snapshot`. The streaming writer buffers one small leaf and the
+open branch frontier.
+
+`IndexedTable::open` takes a `PositionalStore` and returns `None` when the
+snapshot has no table. `visit` accepts nondecreasing keys and invokes the
+callback for every key, including repeats and misses, in that order. Present
+empty values are returned as `Some(&[])`. Borrowed values are valid for the
+callback. If a later page fails admission, callbacks already delivered for
+previous pages are still valid.
+
+A source that supplies borrowed frame slices, such as a caller-owned
+immutable mapping, avoids copying stored table frames. Other positional
+sources use reusable buffers for each active level and support SAC compression.
+Every routed frame is authenticated against its expected identity before use.
+The table requires no separate index file, preloading step or resident cache.
+
+For consecutive keys, `indexed_table::build_dense` accepts a first key
+and an iterator of values. This layout uses fixed ordinal routing, small
+independently compressed blocks and an authenticated directory per shard.
+It supports up to 4,194,304 rows and a decoded block limit of 30 KiB across
+32 consecutive values. Use the radix builder for sparse IDs or larger
+groups. Setting the archive writer to stored encoding lets mapped readers
+authenticate only the selected blocks. Positional reads combine adjacent
+directories and slabs into a reusable buffer and use the same block
+authentication. Outer compression remains readable.
+
+For a large sorted batch, `IndexedTable::partition_keys` prepares disjoint
+ranges for concurrent visits over a shared `Sync` source. Dense partitions
+keep each shard in one range to avoid repeating a directory or slab read.
+Each `visit` applies its own limits. Consume the returned ranges in key
+order when merging results.
+
+A caller that keeps the same snapshot for repeated queries can use
+`IndexedTable::prepare`. It verifies every table frame once and keeps an
+owned packed copy of the rows, including values. `PreparedTable::get`
+uses direct offsets for contiguous keys and binary search for sparse keys.
+The prepared table is independent of the archive source and observes the
+preparation limits, including a 32-bit value-offset bound.
+
 ## Generic container metadata
 
 The optional [`sac.metadata.v1` profile](../specs/02-generic-metadata-v1.md)

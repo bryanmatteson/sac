@@ -1004,6 +1004,30 @@ fn decode_frame_inner(
     Ok(object)
 }
 
+/// Borrow the body of a stored schema-1 byte object after checking the
+/// physical envelope. No content identity is established here. The caller
+/// must authenticate every exposed range against an admitted commitment.
+pub(super) fn stored_byte_body(reference: ObjectRef, frame: &[u8]) -> Result<Option<&[u8]>> {
+    if frame_span(frame)? != frame.len() || frame.len() != reference.address.length as usize {
+        return Err(corrupt("frame span"));
+    }
+    if frame[16..48] != reference.hash.0 {
+        return Err(corrupt("frame expected ID"));
+    }
+    if frame[4] != 0 {
+        return Ok(None);
+    }
+    let stored = le32(frame, 8) as usize;
+    if stored != le32(frame, 12) as usize
+        || frame[6..8] != [0, 0]
+        || frame[FRAME..FRAME + 8] != [7, 0, 1, 0, 0, 0, 0, 0]
+        || frame[FRAME + stored..].iter().any(|&byte| byte != 0)
+    {
+        return Err(corrupt("stored byte frame shape"));
+    }
+    Ok(Some(&frame[FRAME + 8..FRAME + stored]))
+}
+
 /// Authenticated view retaining canonical and physical backing separately.
 /// Child access assembles one reference by value; no child vector is allocated.
 pub struct FrameView<'a> {
@@ -1015,6 +1039,9 @@ pub struct FrameView<'a> {
     count: usize,
 }
 impl FrameView<'_> {
+    pub(crate) fn canonical_len(&self) -> usize {
+        self.canonical.len()
+    }
     pub fn child_count(&self) -> usize {
         self.count
     }
@@ -1110,6 +1137,16 @@ impl FrameDecoder {
         first: u64,
         end: u64,
     ) -> Result<FrameView<'a>> {
+        self.decode_bounded(reference, frame, first, end, MAX_CHUNK_SIZE)
+    }
+    pub(crate) fn decode_bounded<'a>(
+        &'a mut self,
+        reference: ObjectRef,
+        frame: &'a [u8],
+        first: u64,
+        end: u64,
+        max_decoded: usize,
+    ) -> Result<FrameView<'a>> {
         validate_address(reference.address, first, end)?;
         let span = frame_span(frame)?;
         if span != frame.len() || span != reference.address.length as usize {
@@ -1120,6 +1157,9 @@ impl FrameDecoder {
         }
         let stored = le32(frame, 8) as usize;
         let decoded = le32(frame, 12) as usize;
+        if decoded > max_decoded {
+            return Err(Error::Limit("decoded frame bytes"));
+        }
         let count = usize::from(u16::from_le_bytes(frame[6..8].try_into().unwrap()));
         let payload = &frame[FRAME..FRAME + stored];
         let canonical = if frame[4] == 0 {

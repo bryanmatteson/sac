@@ -424,7 +424,7 @@ impl Budget {
         self.charge_edge()?;
         self.time()
     }
-    fn charge_edge(&mut self) -> Result<()> {
+    pub(super) fn charge_edge(&mut self) -> Result<()> {
         charge(&mut self.edges, 1, self.limits.max_edges, "logical edges")
     }
     pub fn entry(&mut self, length: u64) -> Result<()> {
@@ -611,7 +611,7 @@ impl Budget {
             visitor(verified, self, verification.as_deref_mut())
         })
     }
-    fn charge_reference(&mut self, r: ObjectRef) -> Result<()> {
+    pub(super) fn charge_reference(&mut self, r: ObjectRef) -> Result<()> {
         charge(&mut self.frames, 1, self.limits.max_frames, "frame visits")?;
         charge(
             &mut self.source,
@@ -627,7 +627,7 @@ impl Budget {
             .ok_or(Error::Limit("decoded bytes"))?;
         self.charge_decoded(len)
     }
-    fn charge_decoded(&mut self, len: usize) -> Result<()> {
+    pub(super) fn charge_decoded(&mut self, len: usize) -> Result<()> {
         self.memory(len.saturating_mul(3))?;
         charge(
             &mut self.decoded,

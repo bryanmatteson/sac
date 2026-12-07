@@ -2,6 +2,15 @@
 
 ## Unreleased — 0.2.0 prerelease
 
+- Add the optional `sac.indexed_table.v1` profile for immutable ordered
+  integer-key tables with byte values. Sorted lookups read only selected
+  radix branches and authenticate small value pages directly from borrowed
+  positional sources, with reusable buffers for other sources.
+
+- Add a dense indexed-table layout with independently authenticated compressed
+  blocks. Consecutive integer keys are routed directly to byte ranges, and
+  mapped stored slabs support selective verification.
+
 - Add `NativeStore::set_appended_payload_budget`: a writer keeps decoded copies of
   its most recent payload appends (up to 64 KiB each), so reading them back needs
   no shared-cache lock, file read, decompression or hash check. Frame-keeping

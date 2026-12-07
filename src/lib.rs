@@ -14,9 +14,10 @@ pub use v1::{
     ObjectRef, ObjectStore, ObjectView, PAGE_SIZE, PhysicalReadScope, PositionalStore, Preamble,
     PreparedObject, Publication, ReadAt, ReadRequest, ReadStatistics, Reader, Result,
     RewriteSource, SealedWriter, SealingOptions, Slot, Trailer, TraversalLimits, ValidationReport,
-    VerifiedObject, VerifiedObjectView, cbor, copy_closure, copy_closure_with_cache, pack_commit,
-    pack_commit_with_limits, pack_commit_with_options, pack_snapshot, pack_snapshot_with_limits,
-    profiles, recovery, resources, validate_closure, validate_core_edges, validate_core_object,
+    VerifiedObject, VerifiedObjectView, cbor, copy_closure, copy_closure_with_cache, indexed_table,
+    pack_commit, pack_commit_with_limits, pack_commit_with_options, pack_snapshot,
+    pack_snapshot_with_limits, profiles, recovery, resources, validate_closure,
+    validate_core_edges, validate_core_object,
 };
 
 pub use v1::resources::{LiveMap, LiveMapReader};

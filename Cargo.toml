@@ -37,6 +37,8 @@ age                   = { version = "0.12.1", default-features = false, optional
 blake3                = "1.8.5"
 ed25519-dalek         = { version = "2", optional = true }
 hex                   = "0.4"
+lz4_flex              = { version = "0.12", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
+sha2                  = "0.11"
 serde                 = { version = "1", features = ["derive"], optional = true }
 serde_json            = { version = "1", features = ["preserve_order"] }
 thiserror             = "2"
