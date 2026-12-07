@@ -218,6 +218,14 @@ its `read_into` fills caller storage across inline, chunked and sparse ranges.
 lookup and range APIs remain available when ownership is useful. A retained
 view pins its page outside the store cache's residency budget.
 
+`ArchiveReader::visit_directory_names` resolves a sorted batch of direct
+child names starting from a single directory. Pass duplicate names to
+receive duplicate results, and use an empty directory path for the root.
+The visitor receives borrowed access through each authenticated resource
+view and an explicit miss for each absent key. It may observe a prefix if
+a later page fails. The batch shares resource traversal limits and skips
+branches outside the requested routes.
+
 ## Frame encoding and decoding
 
 `v1::wire::FrameEncoder` and `FrameDecoder` provide reusable workspaces and

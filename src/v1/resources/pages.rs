@@ -301,11 +301,311 @@ pub(crate) fn lookup<S: ObjectStore + ?Sized>(
     }
 }
 
+/// Follow the union of sorted lookup routes. Shared prefixes and leaf
+/// validation are paid once, even on a reader with no cached pages.
+pub(crate) fn visit_names<S: ObjectStore + ?Sized>(
+    store: &S,
+    root: ObjectRef,
+    names: &[&[u8]],
+    budget: &mut Budget,
+    visit: &mut impl FnMut(&[u8], Option<SharedEntry>) -> Result<()>,
+) -> Result<()> {
+    NameVisit {
+        store,
+        budget,
+        visit,
+        matches: Vec::new(),
+    }
+    .page(root, names, Interval::default(), 0)
+}
+
+#[derive(Default)]
+struct Interval<'a> {
+    lower: Option<&'a [u8]>,
+    upper: Option<&'a [u8]>,
+    height: Option<u64>,
+}
+
+impl Interval<'_> {
+    fn check(&self, height: u64, first: Option<&[u8]>, last: Option<&[u8]>) -> Result<()> {
+        if self.height.is_some_and(|expected| expected != height) {
+            return Err(corrupt("directory height mismatch"));
+        }
+        if self
+            .lower
+            .is_some_and(|lower| first.is_none_or(|key| key <= lower))
+            || self.upper.is_some_and(|upper| last != Some(upper))
+        {
+            return Err(corrupt("directory interval mismatch"));
+        }
+        Ok(())
+    }
+}
+
+struct NameVisit<'a, S: ?Sized, F> {
+    store: &'a S,
+    budget: &'a mut Budget,
+    visit: &'a mut F,
+    // Only matched rows need offsets. In particular, there is no per-page
+    // allocation proportional to its entries or lifetime past this visit.
+    matches: Vec<(usize, Range<usize>)>,
+}
+
+impl<S, F> NameVisit<'_, S, F>
+where
+    S: ObjectStore + ?Sized,
+    F: FnMut(&[u8], Option<SharedEntry>) -> Result<()>,
+{
+    fn page(
+        &mut self,
+        root: ObjectRef,
+        names: &[&[u8]],
+        interval: Interval<'_>,
+        ancestors: usize,
+    ) -> Result<()> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        self.budget.edge()?;
+        let object = self.budget.get(self.store, root)?;
+        let bytes = ObjectView::from(object.as_ref()).canonical_len();
+        self.budget.memory(
+            ancestors
+                .saturating_add(bytes.saturating_mul(3))
+                .saturating_add(
+                    self.matches
+                        .capacity()
+                        .saturating_mul(size_of::<(usize, Range<usize>)>()),
+                ),
+        )?;
+        if object.version != 1 {
+            return Err(Error::Unsupported("directory schema".into()));
+        }
+        let body = cbor_view::admitted(&object.bytes)?;
+        match object.kind {
+            3 => self.leaf(&object, body, names, interval, ancestors),
+            4 => {
+                let [height, rows] = body.fields()?;
+                let height = height.uint()?;
+                let child_height = height
+                    .checked_sub(1)
+                    .filter(|height| *height < 16)
+                    .ok_or_else(|| corrupt("directory branch height"))?;
+                let mut keys = rows.array()?;
+                let first = keys
+                    .next()
+                    .ok_or_else(|| corrupt("empty directory branch"))??
+                    .first_field(2)?
+                    .bytes()?;
+                let last = keys
+                    .last()
+                    .ok_or_else(|| corrupt("directory branch with one child"))??
+                    .first_field(2)?
+                    .bytes()?;
+                interval.check(height, Some(first), Some(last))?;
+
+                let mut remaining = names;
+                let mut lower = interval.lower;
+                for row in rows.array()? {
+                    let [upper, child] = row?.fields()?;
+                    let upper = upper.bytes()?;
+                    let split = remaining.partition_point(|&name| name <= upper);
+                    if split != 0 {
+                        let next = *object
+                            .children
+                            .get(
+                                usize::try_from(child.uint()?)
+                                    .map_err(|_| corrupt("child index"))?,
+                            )
+                            .ok_or_else(|| corrupt("child index"))?;
+                        self.budget.check_reference(root, next)?;
+                        self.page(
+                            next,
+                            &remaining[..split],
+                            Interval {
+                                lower,
+                                upper: Some(upper),
+                                height: Some(child_height),
+                            },
+                            ancestors.saturating_add(bytes),
+                        )?;
+                        remaining = &remaining[split..];
+                        if remaining.is_empty() {
+                            break;
+                        }
+                    }
+                    lower = Some(upper);
+                }
+                for &missing in remaining {
+                    self.budget.time()?;
+                    (self.visit)(missing, None)?;
+                }
+                Ok(())
+            }
+            _ => Err(corrupt("expected directory node")),
+        }
+    }
+
+    fn leaf(
+        &mut self,
+        object: &Arc<CanonicalObject>,
+        body: Item<'_>,
+        names: &[&[u8]],
+        interval: Interval<'_>,
+        ancestors: usize,
+    ) -> Result<()> {
+        let mut pending = 0;
+        let mut first = None;
+        let mut last = None;
+        self.matches.clear();
+        for row in body.array()? {
+            let row = row?;
+            let key = row.first_field(4)?.bytes()?;
+            first = first.or(Some(key));
+            last = Some(key);
+            while pending < names.len() && names[pending] <= key {
+                if names[pending] == key {
+                    if self.matches.len() == self.matches.capacity() {
+                        let capacity = self.matches.capacity().max(4).saturating_mul(2);
+                        self.budget.memory(
+                            ancestors
+                                .saturating_add(ObjectView::from(object.as_ref()).canonical_len())
+                                .saturating_add(capacity.saturating_mul(size_of::<(
+                                    usize,
+                                    Range<usize>,
+                                )>(
+                                ))),
+                        )?;
+                        self.matches.reserve_exact(capacity - self.matches.len());
+                    }
+                    let start = row.encoded().as_ptr() as usize - object.bytes.as_ptr() as usize;
+                    self.matches
+                        .push((pending, start..start + row.encoded().len()));
+                }
+                pending += 1;
+            }
+        }
+        interval.check(0, first, last)?;
+        let mut found = self.matches.iter().peekable();
+        for (position, &name) in names.iter().enumerate() {
+            self.budget.time()?;
+            let entry = found
+                .next_if(|(matched, _)| *matched == position)
+                .map(|(_, row)| SharedEntry {
+                    object: Arc::clone(object),
+                    row: row.clone(),
+                });
+            (self.visit)(name, entry)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::v1::MemoryStore;
     use crate::v1::resources::ArchiveBuilder;
+
+    #[test]
+    fn sorted_directory_visit_matches_points_and_admits_only_selected_pages() {
+        use std::cell::Cell;
+
+        let mut store = MemoryStore::sealed();
+        let snapshot = {
+            let mut builder = ArchiveBuilder::new(&mut store);
+            builder.set_page_limit(4096).unwrap();
+            for ordinal in (0..6400u32).step_by(2) {
+                builder
+                    .add_file(
+                        &[b"records".to_vec(), format!("key{ordinal:05}").into_bytes()],
+                        &ordinal.to_le_bytes(),
+                    )
+                    .unwrap();
+            }
+            builder.finish().unwrap()
+        };
+        store.publish(snapshot).unwrap();
+        let snapshot = store.reader().unwrap().snapshot().unwrap();
+
+        struct CountReads<'a>(&'a MemoryStore, Cell<usize>);
+        impl ObjectStore for CountReads<'_> {
+            fn get(&self, reference: ObjectRef) -> Result<CanonicalObject> {
+                self.1.set(self.1.get() + 1);
+                self.0.get(reference)
+            }
+
+            fn put(&mut self, _: u16, _: u16, _: &[u8], _: &[ObjectRef]) -> Result<ObjectRef> {
+                unreachable!("read counter is read only")
+            }
+        }
+        let counted = CountReads(&store, Cell::new(0));
+        let reader = ArchiveReader::open(&counted, snapshot, Limits::default()).unwrap();
+        let path = vec![b"records".to_vec()];
+        let names: &[&[u8]] = &[
+            b"a",
+            b"key00000",
+            b"key00002",
+            b"key00002",
+            b"key00003",
+            b"key00004",
+            b"key00812",
+            b"key05462",
+            b"key06398",
+            b"z",
+        ];
+        counted.1.set(0);
+        let expected = names
+            .iter()
+            .map(|name| {
+                let mut path = path.clone();
+                path.push(name.to_vec());
+                reader.lookup_shared(&path).unwrap().map(|file| {
+                    let Some(FileContents::Inline(value)) = file.file_contents().unwrap() else {
+                        panic!("expected inline record")
+                    };
+                    value.to_vec()
+                })
+            })
+            .collect::<Vec<_>>();
+        let point_reads = counted.1.replace(0);
+        let mut actual = Vec::new();
+        reader
+            .visit_directory_names(&path, names, |name, file| {
+                assert_eq!(name, names[actual.len()]);
+                actual.push(file.map(|file| {
+                    let Some(FileContents::Inline(value)) = file.file_contents().unwrap() else {
+                        panic!("expected inline record")
+                    };
+                    value.to_vec()
+                }));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(actual, expected);
+        assert!(counted.1.get() < point_reads);
+        assert!(
+            reader
+                .visit_directory_names(&path, &[b"z", b"a"], |_, _| {
+                    panic!("unsorted input must fail before callbacks")
+                })
+                .is_err()
+        );
+
+        let limited = ArchiveReader::open(
+            &store,
+            snapshot,
+            Limits {
+                max_entries: 2,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            limited.visit_directory_names(&path, names, |_, _| Ok(())),
+            Err(Error::Limit("directory batch names"))
+        ));
+    }
 
     #[test]
     fn indexed_lookup_agrees_with_a_pass_over_each_row() {

@@ -11,6 +11,10 @@
   blocks. Consecutive integer keys are routed directly to byte ranges, and
   mapped stored slabs support selective verification.
 
+- Add `ArchiveReader::visit_directory_names` for sorted batches of direct
+  child names. It authenticates shared branches once and visits matches
+  and misses in request order.
+
 - Add `NativeStore::set_appended_payload_budget`: a writer keeps decoded copies of
   its most recent payload appends (up to 64 KiB each), so reading them back needs
   no shared-cache lock, file read, decompression or hash check. Frame-keeping

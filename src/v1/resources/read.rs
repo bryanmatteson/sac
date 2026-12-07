@@ -84,6 +84,50 @@ impl<'a, S: ObjectStore + ?Sized> ArchiveReader<'a, S> {
             .find_shared(path, &mut budget)?
             .map(|entry| ResourceView { entry }))
     }
+    /// Resolve sorted direct child names in one directory. An empty path
+    /// names the root. Repeated keys and missing names each get a callback
+    /// in the requested order. The visitor may receive a prefix before a
+    /// later page or callback fails. Missing names are not a whole-directory
+    /// validation result.
+    pub fn visit_directory_names(
+        &self,
+        path: &[Vec<u8>],
+        names: &[&[u8]],
+        mut visit: impl FnMut(&[u8], Option<ResourceView>) -> Result<()>,
+    ) -> Result<()> {
+        let mut budget = Budget::new(self.limits.clone());
+        if names.len() as u64 > self.limits.max_entries {
+            return Err(Error::Limit("directory batch names"));
+        }
+        let mut previous = None;
+        for &name in names {
+            budget.time()?;
+            check_key(name)?;
+            if previous.is_some_and(|key| key > name) {
+                return Err(corrupt("directory lookup names are not sorted"));
+            }
+            previous = Some(name);
+        }
+        let directory = if path.is_empty() {
+            self.directory
+        } else {
+            let entry = self
+                .find_shared(path, &mut budget)?
+                .ok_or_else(|| corrupt("directory route has no match"))?;
+            let [_, kind, _, value] = entry.fields()?;
+            if kind.uint()? != 1 {
+                return Err(corrupt("expected directory"));
+            }
+            entry.child(value)?
+        };
+        super::pages::visit_names(
+            self.store,
+            directory,
+            names,
+            &mut budget,
+            &mut |name, entry| visit(name, entry.map(|entry| ResourceView { entry })),
+        )
+    }
     pub fn validate_directory(&self, path: &[Vec<u8>]) -> Result<DirectoryValidated> {
         let mut budget = Budget::new(self.limits.clone());
         let root = if path.is_empty() {
