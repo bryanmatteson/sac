@@ -753,6 +753,39 @@ impl Reader {
             counters: Arc::default(),
         }
     }
+    pub(super) fn live_slot_unchanged<S: ReadAt + ?Sized>(&self, source: &S) -> Result<bool> {
+        if self.header.policy != LocatorPolicy::Live {
+            return Ok(false);
+        }
+        let Some(current) = self.publication else {
+            return Ok(false);
+        };
+        if source.len()? < BOOTSTRAP_SIZE as u64 {
+            return Ok(false);
+        }
+        let mut slot_bytes = [0u8; 2 * PAGE_SIZE];
+        source.read_exact_at(PAGE_SIZE as u64, &mut slot_bytes)?;
+        let mut selected: Option<Slot> = None;
+        for index in 0..2 {
+            match Slot::decode(
+                &slot_bytes[index * PAGE_SIZE..(index + 1) * PAGE_SIZE],
+                &self.header,
+                index,
+            ) {
+                Ok(Some(slot)) => {
+                    if selected.is_none_or(|prev| slot.generation > prev.generation) {
+                        selected = Some(slot);
+                    }
+                }
+                Ok(None) => {}
+                Err(Error::Corrupt(message)) if message == "slot checksum" => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(selected.is_some_and(|slot| {
+            slot.generation == current.generation && slot.trailer_offset == self.trailer_offset
+        }))
+    }
     pub fn open_at<S: ReadAt + ?Sized>(source: &S) -> Result<Self> {
         let len = source.len()?;
         if len < 128 {

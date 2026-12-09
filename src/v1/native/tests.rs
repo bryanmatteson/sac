@@ -2527,3 +2527,48 @@ fn appended_payload_copies_read_back_without_io() {
     assert_eq!(file.compressed, Some(compressed));
     store.validate().unwrap();
 }
+
+#[test]
+fn refresh_read_only_tracks_external_publications_and_preserves_decoded_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("follower.sac");
+    let mut writer = NativeStore::create_live(&path, [7; 16]).unwrap();
+    let shared_payload = vec![0x5Au8; 16 * 1024];
+    let shared_ref = writer.put(65000, 1, &shared_payload, &[]).unwrap();
+    let root1 = snapshot(&mut writer, b"gen-1");
+    writer.publish(root1).unwrap();
+
+    let mut follower = NativeStore::open(&path, false).unwrap();
+    follower.set_decoded_cache_budget(16 << 20);
+    // Warm the follower's decoded cache on generation 1.
+    assert_eq!(follower.get(shared_ref).unwrap().bytes, shared_payload);
+    let cache_before = follower.cache_usage().decoded_bytes;
+    assert!(cache_before >= shared_payload.len());
+
+    // Unchanged store returns false without disturbing the cache.
+    assert!(!follower.refresh_read_only().unwrap());
+    assert_eq!(follower.cache_usage().decoded_bytes, cache_before);
+
+    // External writer publishes generation 2 on the same inode.
+    let extra_ref = writer.put(65000, 2, b"gen-2-payload", &[]).unwrap();
+    let root2 = snapshot(&mut writer, b"gen-2");
+    let pub2 = writer.publish(root2).unwrap();
+
+    // In-place refresh sees generation 2 and keeps the warmed cache hot!
+    assert!(follower.refresh_read_only().unwrap());
+    assert_eq!(follower.root().unwrap().root, pub2.root);
+    assert_eq!(follower.root().unwrap().generation, pub2.generation);
+    assert!(follower.cache_usage().decoded_bytes >= cache_before);
+    let phys_before = follower.physical_statistics();
+    assert_eq!(follower.get(shared_ref).unwrap().bytes, shared_payload);
+    assert_eq!(
+        follower.physical_statistics().read_bytes,
+        phys_before.read_bytes,
+        "cached object from gen-1 must remain a zero-I/O cache hit after refresh_read_only"
+    );
+    assert_eq!(follower.get(extra_ref).unwrap().bytes, b"gen-2-payload");
+    assert!(!follower.refresh_read_only().unwrap());
+
+    // Writable store is a no-op.
+    assert!(!writer.refresh_read_only().unwrap());
+}

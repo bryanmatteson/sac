@@ -519,6 +519,110 @@ impl NativeStore {
             verify_file_path(&self.file.lock().unwrap(), &self.path)
         }
     }
+    /// Refresh an open read-only follower in place when an external writer has
+    /// published a newer slot generation or atomically replaced the file.
+    ///
+    /// On the common same-inode append path, this checks only the two 4 KiB
+    /// slot headers on the open descriptor, re-admits the newest trailer when
+    /// the generation advances, refreshes the reader lease, and preserves the
+    /// decoded object cache warm without reopening the file.
+    ///
+    /// Returns `Ok(true)` if the store advanced to a newer publication or
+    /// replaced inode, and `Ok(false)` if it is writable or already current.
+    pub fn refresh_read_only(&mut self) -> Result<bool> {
+        if self.writable || self.pending.is_some() {
+            return Ok(false);
+        }
+        let same_inode = verify_file_path(self.file.get_mut().unwrap(), &self.path).is_ok();
+        if same_inode {
+            if self.reader.header.policy != wire::LocatorPolicy::Live {
+                return Ok(false);
+            }
+            let file = self.file.get_mut().unwrap();
+            let source = FileSource {
+                file,
+                io: &self.io,
+            };
+            if self.reader.live_slot_unchanged(&source)? {
+                return Ok(false);
+            }
+            #[cfg(unix)]
+            let admission = {
+                let dir = leases::domain(file)?;
+                let gate = leases::gate(&dir, false)?;
+                if leases::pending(&dir) {
+                    return Err(Error::RecoveryRequired);
+                }
+                Some(gate)
+            };
+            let new_reader = admit_file(file, &self.io)?;
+            if new_reader.header != self.reader.header {
+                return Err(corrupt("live preamble changed during in-place refresh"));
+            }
+            if new_reader.publication == self.reader.publication {
+                #[cfg(unix)]
+                drop(admission);
+                return Ok(false);
+            }
+            self.end = new_reader.committed_end();
+            self.reader = new_reader;
+            #[cfg(unix)]
+            {
+                if let Some(lease) = &mut self.reader_lease {
+                    lease.refresh(&self.reader)?;
+                } else {
+                    self.reader_lease = Some(leases::Lease::register(
+                        self.file.get_mut().unwrap(),
+                        &self.reader,
+                    )?);
+                }
+                drop(admission);
+            }
+            return Ok(true);
+        }
+
+        // The path was atomically replaced (e.g. external compaction). Re-open
+        // the new descriptor and advance file identity while keeping the cache
+        // lock and configured budget intact for any still-pinned readers.
+        let new_file = options(false).open(&self.path)?;
+        #[cfg(unix)]
+        platform::random_reads(&new_file);
+        #[cfg(unix)]
+        let admission = {
+            let mut header = [0; 128];
+            read_at(&new_file, &mut header, 0)?;
+            if header[8] == 1 {
+                let dir = leases::domain(&new_file)?;
+                let gate = leases::gate(&dir, false)?;
+                if leases::pending(&dir) {
+                    return Err(Error::RecoveryRequired);
+                }
+                Some(gate)
+            } else {
+                None
+            }
+        };
+        let new_reader = admit_file(&new_file, &self.io)?;
+        self.end = new_reader.committed_end();
+        self.reader = new_reader;
+        self.file = Mutex::new(new_file);
+        self.file_identity = next_file_identity();
+        self.generation = Arc::new(FileGeneration::default());
+        self.node = std::sync::OnceLock::new();
+        #[cfg(unix)]
+        {
+            self.reader_lease = if self.reader.header.policy == wire::LocatorPolicy::Live {
+                Some(leases::Lease::register(
+                    self.file.get_mut().unwrap(),
+                    &self.reader,
+                )?)
+            } else {
+                None
+            };
+            drop(admission);
+        }
+        Ok(true)
+    }
     /// Let resource builders hash and compress up to `threads` byte objects
     /// at the same time. The store still appends the frames one at a time, in
     /// the order of the puts, so the file has the same bytes as with one
