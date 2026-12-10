@@ -1,0 +1,8 @@
+// Project-scoped build policy for SAC (`voss.config.voss`).
+// Protects checkouts from accidental unapproved release-profile builds;
+// set `VOSS_ALLOW_RELEASE=1` when intentionally running `--profile release`.
+module sac.project_config
+
+output = config {
+    require_release_opt_in = true
+}

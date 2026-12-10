@@ -753,6 +753,7 @@ impl Reader {
             counters: Arc::default(),
         }
     }
+    #[cfg(feature = "native")]
     pub(super) fn live_slot_unchanged<S: ReadAt + ?Sized>(&self, source: &S) -> Result<bool> {
         if self.header.policy != LocatorPolicy::Live {
             return Ok(false);

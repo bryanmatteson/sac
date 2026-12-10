@@ -134,6 +134,14 @@ for job in $jobs; do
     fi
 done
 
+# A custom CARGO command is handled by the standalone runner.
+if [ "${SAC_CI_NO_VOSS:-0}" != "1" ] && [ "$CARGO" = cargo ] && command -v voss >/dev/null 2>&1; then
+    if [ $# -eq 0 ]; then
+        set -- $ALL_JOBS
+    fi
+    exec voss build --define "python=$PYTHON" "$@"
+fi
+
 mkdir -p "$LOGS"
 failed=""
 for job in $jobs; do

@@ -539,10 +539,7 @@ impl NativeStore {
                 return Ok(false);
             }
             let file = self.file.get_mut().unwrap();
-            let source = FileSource {
-                file,
-                io: &self.io,
-            };
+            let source = FileSource { file, io: &self.io };
             if self.reader.live_slot_unchanged(&source)? {
                 return Ok(false);
             }

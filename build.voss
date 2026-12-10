@@ -1,0 +1,239 @@
+// Checked build, dev-server, CI, and release graph for SAC (`voss build`, `voss.build/v2`).
+import voss.build.*
+import voss.build.rust
+
+fn cli_contract() -> BinaryContract => BinaryContract {
+    allowed_dylib_prefixes = ["/System/Library/", "/usr/lib/", "@rpath/"]
+    min_macos = "13.0"
+}
+
+fn feature_check(feature: String) -> ProductSpec => bundle_spec {
+    name = "feature-" + feature
+    kind = "task"
+    cache = false
+    environment = ["RUST_TEST_THREADS": "1"]
+    commands {
+        run "cargo" { arguments ["test", "--locked", "--no-default-features", "--features", feature, "--lib", "--bins", "--tests", "--examples"] }
+        run "cargo" { arguments ["test", "--locked", "--no-default-features", "--features", feature, "--doc"] }
+    }
+    inputs = ["Cargo.toml", "Cargo.lock", "src", "tests", "examples", "conformance"]
+}
+
+output = build {
+    let_toolchain rust.toolchain(channel: "1.97.1")
+    variable "python" "python3"
+    variable "msrv" "1.90"
+    variable "registry_listen" "127.0.0.1:8788"
+
+    // -----------------------------------------------------------------------
+    // Core binaries (dev + verified release)
+    // -----------------------------------------------------------------------
+    executable "sac-dev" {
+        cargo "Cargo.toml" { package = "sac"; profile = "dev" }
+        inputs = ["Cargo.toml", "Cargo.lock", "src"]
+    }
+
+    executable "sac-registry-dev" {
+        cargo "registry/Cargo.toml" { package = "sac-registry"; profile = "dev" }
+        inputs = ["Cargo.toml", "Cargo.lock", "src", "registry"]
+    }
+
+    executable "sac" {
+        cargo "Cargo.toml" { package = "sac"; verify_binary = cli_contract() }
+        inputs = ["Cargo.toml", "Cargo.lock", "src"]
+    }
+
+    executable "sac-registry" {
+        cargo "registry/Cargo.toml" { package = "sac-registry"; verify_binary = cli_contract() }
+        inputs = ["Cargo.toml", "Cargo.lock", "src", "registry"]
+    }
+
+    // -----------------------------------------------------------------------
+    // Verification, feature matrix, and conformance tasks
+    // -----------------------------------------------------------------------
+    task "rust" {
+        cache = false
+        environment = ["RUST_TEST_THREADS": "1"]
+        commands {
+            run "cargo" { arguments ["fmt", "--all", "--check"] }
+            run "cargo" { arguments ["clippy", "--locked", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings"] }
+            run "cargo" { arguments ["test", "--locked", "--workspace", "--all-features", "--lib", "--bins", "--tests", "--examples"] }
+            run "cargo" { arguments ["test", "--locked", "--workspace", "--all-features", "--doc"] }
+        }
+        inputs = ["Cargo.toml", "Cargo.lock", "src", "tests", "examples", "registry", "conformance"]
+    }
+
+    task "core-only" {
+        cache = false
+        environment = ["RUST_TEST_THREADS": "1"]
+        commands {
+            run "cargo" { arguments ["clippy", "--locked", "--all-targets", "--no-default-features", "--", "-D", "warnings"] }
+            run "cargo" { arguments ["test", "--locked", "--no-default-features", "--lib", "--bins", "--tests", "--examples"] }
+            run "cargo" { arguments ["test", "--locked", "--no-default-features", "--doc"] }
+        }
+        inputs = ["Cargo.toml", "Cargo.lock", "src", "tests", "examples", "conformance"]
+    }
+
+    matrix_bundles {
+        targets = ["trust", "compression", "native", "http", "privacy-age", "serde"]
+        build_each = feature_check
+    }
+
+    group "features" {
+        uses [
+            product("feature-trust"),
+            product("feature-compression"),
+            product("feature-native"),
+            product("feature-http"),
+            product("feature-privacy-age"),
+            product("feature-serde"),
+        ]
+    }
+
+    task "msrv" {
+        cache = false
+        commands {
+        run "cargo" { arguments ["+{var:msrv}", "build", "--locked", "--no-default-features"] }
+        run "cargo" { arguments ["+{var:msrv}", "build", "--locked", "--workspace", "--all-features"] }
+        }
+        inputs = ["Cargo.toml", "Cargo.lock", "src", "registry"]
+    }
+
+    task "fuzz-build" {
+        cache = false
+        commands {
+            run "cargo" { arguments ["+nightly", "fuzz", "build", "--dev"] }
+        }
+        inputs = ["Cargo.toml", "Cargo.lock", "src", "fuzz"]
+    }
+
+    task "package" {
+        cache = false
+        commands {
+            run "cargo" { arguments ["package", "--all-features", "--allow-dirty"] }
+            run "cargo" { arguments ["package", "--list", "--all-features", "--allow-dirty"] }
+        }
+        inputs = ["Cargo.toml", "Cargo.lock", "src", "specs", "README.md", "CHANGELOG.md", "LICENSE"]
+    }
+
+    task "python" {
+        cache = false
+        commands {
+            run "{var:python}" { arguments ["tools/generate_conformance.py", "--check"] }
+            run "{var:python}" { arguments ["tools/test_sac1_recover.py"] }
+            run "{var:python}" { arguments ["tools/test_sac1_recovery_records.py"] }
+        }
+        inputs = ["conformance", "tools/generate_conformance.py", "tools/sac1_recover.py", "tools/test_sac1_recover.py", "tools/test_sac1_recovery_records.py"]
+    }
+
+    group "dev-bins" {
+        uses [product("sac-dev"), product("sac-registry-dev")]
+    }
+
+    group "ci" {
+        uses [product("rust"), product("core-only"), product("features"), product("package")]
+    }
+
+    // -----------------------------------------------------------------------
+    // Supervised dev service (`voss build dev`)
+    // -----------------------------------------------------------------------
+    include_product dev_service(DevService {
+        name = "registry"
+        description = "Local writable SAC1 content-addressed artifact registry with auto-rebuild on edit"
+        program = "{dep:sac-registry-dev}/bin/sac-registry{exe}"
+        arguments = ["--registry", "target/sac-registry-dev", "serve", "--listen", "{var:registry_listen}", "--writable"]
+        build_dependencies = ["sac-registry-dev"]
+        ready_tcp = "127.0.0.1:8788"
+        reload = DevReload.Restart
+    })
+
+    // -----------------------------------------------------------------------
+    // Checked Dev, CI, and Release Pipelines (`voss build pipeline list|plan|run`)
+    // -----------------------------------------------------------------------
+    include_product verify_stage(VerifyStage {
+        id = "dev-fmt"
+        description = "Check Rust formatting across SAC workspace"
+        shell = "cargo fmt --all --check"
+    })
+    include_product build_targets_stage(BuildTargetsStage {
+        id = "dev-build"
+        description = "Build fast dev-profile sac CLI and sac-registry companion"
+        depends_on = ["dev-fmt"]
+        targets = ["sac-dev", "sac-registry-dev"]
+        profile = "dev"
+    })
+    include_product verify_stage(VerifyStage {
+        id = "dev-test"
+        description = "Run fast library unit tests across sac and sac-registry"
+        depends_on = ["dev-build"]
+        shell = "RUST_TEST_THREADS=1 cargo test --locked --workspace --all-features --lib"
+    })
+    include_product build_targets_stage(BuildTargetsStage {
+        id = "ci-rust"
+        description = "Run workspace fmt, clippy (--all-features -D warnings), tests, and doctests"
+        targets = ["rust"]
+    })
+    include_product build_targets_stage(BuildTargetsStage {
+        id = "ci-matrix"
+        description = "Run core-only, independent optional-feature matrix, and crate packaging checks"
+        depends_on = ["ci-rust"]
+        targets = ["core-only", "features", "package"]
+    })
+    include_product build_targets_stage(BuildTargetsStage {
+        id = "ci-python"
+        description = "Verify conformance vectors and independent Python SAC1 reference reader"
+        depends_on = ["ci-rust"]
+        targets = ["python"]
+    })
+    include_product build_targets_stage(BuildTargetsStage {
+        id = "ci-msrv"
+        description = "Verify builds against Cargo.toml minimum supported Rust version"
+        depends_on = ["ci-rust"]
+        targets = ["msrv"]
+    })
+    include_product build_targets_stage(BuildTargetsStage {
+        id = "build-release"
+        description = "Build BinaryContract-verified release sac and sac-registry binaries via build.voss"
+        depends_on = ["ci-matrix"]
+        targets = ["sac", "sac-registry"]
+        profile = "release"
+    })
+    include_product app_release_bundle_stage(AppReleaseBundleStage {
+        id = "bundle-release"
+        app_name = "sac"
+        depends_on = ["build-release"]
+        sources = ["build-release"]
+        description = "Bundle SAC release binaries with canonical SHA256SUMS and manifest"
+    })
+    include_product publish_external_stage(PublishExternalStage {
+        id = "publish-github"
+        provider = "github-release"
+        depends_on = ["bundle-release"]
+        secrets = ["GH_TOKEN"]
+        config = ["VOSS_STAGE_REPO": "bryanmatteson/sac"]
+        description = "Upload verified SAC release bundle to GitHub Releases"
+    })
+
+    include_product pipeline_def(PipelineDef {
+        name = "dev"
+        description = "Fast inner-loop dev pipeline: fmt -> dev binaries -> workspace library tests"
+        stages = ["dev-fmt", "dev-build", "dev-test"]
+    })
+    include_product pipeline_def(PipelineDef {
+        name = "ci"
+        description = "Full Rust local CI: fmt/clippy/tests -> core-only + feature matrix + package"
+        stages = ["ci-rust", "ci-matrix"]
+    })
+    include_product pipeline_def(PipelineDef {
+        name = "ci-full"
+        description = "Complete local CI including independent Python conformance reader and MSRV"
+        stages = ["ci-rust", "ci-matrix", "ci-python", "ci-msrv"]
+    })
+    include_product pipeline_def(PipelineDef {
+        name = "release"
+        description = "End-to-end SAC release pipeline: CI -> verified release binaries -> SHA256SUMS bundle -> GitHub Release"
+        stages = ["ci-rust", "ci-matrix", "build-release", "bundle-release", "publish-github"]
+    })
+
+    default ["sac"]
+}

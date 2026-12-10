@@ -20,20 +20,30 @@ contribution, you agree to license it under the same terms.
 You need a Rust toolchain. The minimum supported Rust version is 1.90.
 
 SAC has no hosted continuous integration. The checks run on your computer, on
-request. Run all of them before you open a pull request:
+request, through the checked Voss build graph in [build.voss](build.voss) (or
+`tools/ci.sh` in environments without `voss`). Run all of them before you open a
+pull request:
+
+```sh
+voss build --plan --json    # inspect the build graph
+voss build                  # build the `sac` CLI
+voss build ci               # run rust, core-only, features, and package checks
+voss build rust python --define python=.venv/bin/python
+```
+
+You can run all CI jobs, list them, or select individual jobs through the shell runner:
 
 ```sh
 tools/ci.sh
-```
-
-The script runs each job, writes the output of each job to
-`target/ci/<job>.log`, and prints a summary. It exits with a nonzero code if a
-job fails. To see the jobs or to run only some of them:
-
-```sh
 tools/ci.sh --list
 tools/ci.sh rust python
 ```
+
+`tools/ci.sh` uses Voss when available. With `SAC_CI_NO_VOSS=1` or a custom
+`CARGO` command, it uses the standalone runner and writes job logs to
+`target/ci/<job>.log`. A failing job exits with a nonzero status. To offload
+checks to a remote SSH build host with automatic local fallback, use
+`voss remote build --auto --keep --slot <slot> -- ...`.
 
 | Job | Checks |
 | --- | --- |
@@ -45,7 +55,8 @@ tools/ci.sh rust python
 | `package` | Build and file list of the crate package. |
 | `python` | The independent Python reader and the conformance vectors. |
 
-If a tool is missing, the job fails and prints the command that installs it.
+If a required tool is missing, the job fails. The standalone runner prints
+installation instructions for missing Python packages, Rust MSRV, and fuzz tooling.
 
 The script runs the tests of each test program on one thread. Some tests start
 a child process, and a new child holds a copy of each open file lock for a

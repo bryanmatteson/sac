@@ -49,9 +49,10 @@ a different project. Use a Git dependency and pin a commit:
 sac = { git = "https://github.com/bryanmatteson/sac", rev = "<commit>" }
 ```
 
-To install the `sac` command-line tool from a checkout:
+To build or install the `sac` command-line tool from a checkout:
 
 ```sh
+voss build                     # checked build graph in build.voss (or `voss build ci`)
 cargo install --locked --path .
 ```
 

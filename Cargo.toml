@@ -13,6 +13,12 @@ keywords    = ["sac", "container", "binary-format", "blake3", "merkle"]
 # Keep the published package to the crate and specification; executable
 # conformance vectors, fuzz targets and recovery tools live in the repository.
 exclude = [
+    ".agents/",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "build.voss",
+    "voss.config.voss",
+    "voss.lock",
     "conformance/",
     "fuzz/",
     "tools/",
